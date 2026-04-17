@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Convex
+convex/_generated/
+.convex/
+
+# Logs
+logs/
+
+# Build
+dist/
+
+# Test coverage
+coverage/
+
+# Bun
+*.bun
+
+# TypeScript
+*.tsbuildinfo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
