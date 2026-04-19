@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node", "vitest/globals"]
   },
-  "include": ["convex/**/*.ts", "vitest.config.ts"]
+  "include": ["convex/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"]
 }

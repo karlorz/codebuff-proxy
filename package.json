@@ -4,10 +4,27 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "mkdir -p logs && convex dev 2>&1 | tee -a logs/convex.log",
+    "dev": "bash scripts/dev.sh",
+    "dev:clean": "bash scripts/dev-clean.sh",
+    "dev:local": "bun run --env-file .env.local dev",
+    "dev:cloud": "bash scripts/dev.sh --cloud",
     "deploy": "convex deploy",
+    "deploy:prod": "bun run --env-file .env.deploy deploy",
+    "env:push:prod": "bun run --env-file .env.deploy convex env set --from-file .env",
+    "env:list:prod": "bun run --env-file .env.deploy convex env list",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "typecheck:env": "bun run --env-file .env typecheck",
+    "test": "vitest run",
+    "test:local": "bun run --env-file .env.local test",
+    "test:e2e": "E2E_TARGETS=local,gateway bun run test:e2e:chat",
+    "test:e2e:smoke": "E2E_TARGETS=local,gateway E2E_ASSERT_RUN_CACHE=0 bun run test:e2e:chat",
+    "test:e2e:chat": "bash scripts/run-with-local-dev.sh bun run scripts/chat-completions-e2e.ts",
+    "test:e2e:chat:local": "E2E_TARGETS=local bun run test:e2e:chat",
+    "test:e2e:chat:gateway": "E2E_TARGETS=gateway bun run test:e2e:chat",
+    "test:e2e:chat:gateway:prod": "E2E_TARGETS=gateway E2E_FREEBUFF_SESSION_MODE=off E2E_ASSERT_RUN_CACHE=0 bun run test:e2e:chat",
+    "claude:headless:check": "bash scripts/claude-headless-check.sh",
+    "test:e2e:full": "bash scripts/test-e2e-full.sh",
+    "test:e2e:prod": "bun run test:e2e:chat:gateway:prod && CLAUDE_HEADLESS_PREFLIGHT_TARGET=gateway bun run claude:headless:check"
   },
   "dependencies": {
     "convex": "^1.35.1"
