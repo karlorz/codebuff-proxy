@@ -107,7 +107,7 @@ Default auto-created run `agentId` selection:
 1. `x-codebuff-agent-id` header
 2. request `codebuff_metadata.agent_id`
 3. `CODEBUFF_RUN_AGENT_ID` env override
-4. if request resolves to `cost_mode=free`, model-based free defaults (`base2-free`/`file-picker`/`file-picker-max`/`thinker-with-files-gemini`)
+4. if request resolves to `cost_mode=free`, model-based free defaults (`base2-free`/`file-picker`/`file-picker-max`)
 5. otherwise paid default `base2`
 
 ### `cost_mode` default and override
@@ -289,7 +289,7 @@ curl http://127.0.0.1:3211/v1/chat/completions \
 - `CODEBUFF_PROXY_BASE_URL`
 - `CODEBUFF_PLATFORM_API_KEY`
 - `CODEBUFF_PROXY_PLACEHOLDER_API_KEY`
-- `CODEBUFF_MODELS` (default: `z-ai/glm-5.1,minimax/minimax-m2.7,google/gemini-2.5-flash-lite,google/gemini-3.1-flash-lite-preview,google/gemini-3.1-pro-preview`)
+- `CODEBUFF_MODELS` (default: `z-ai/glm-5.1,minimax/minimax-m2.7,google/gemini-2.5-flash-lite,google/gemini-3.1-flash-lite-preview`)
 - `CODEBUFF_OPENAI_COMPAT_UA_VERSION`
 - `CODEBUFF_CLIENT_USER_AGENT`
 - `CODEBUFF_PROXY_LOG_LEVEL` (or `LOG_LEVEL`)

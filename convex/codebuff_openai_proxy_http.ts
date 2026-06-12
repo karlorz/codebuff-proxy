@@ -2,9 +2,12 @@ import { httpActionGeneric } from "convex/server";
 
 type JsonRecord = Record<string, unknown>;
 
+type UpstreamApiKeySource = "request" | "platform";
+
 type UpstreamConfig = {
   baseUrl: string;
   apiKey: string;
+  apiKeySource: UpstreamApiKeySource;
 };
 
 const DEFAULT_CODEBUFF_BASE_URL = "https://www.codebuff.com";
@@ -19,7 +22,6 @@ const DEFAULT_CODEBUFF_MODELS = [
   "z-ai/glm-5.1",
   "google/gemini-2.5-flash-lite",
   "google/gemini-3.1-flash-lite-preview",
-  "google/gemini-3.1-pro-preview",
 ] as const;
 const DEFAULT_RUN_AGENT_ID = "base2-free";
 const DEFAULT_PAID_RUN_AGENT_ID = "base2";
@@ -47,7 +49,6 @@ const FREE_MODE_MODEL_AGENT_IDS: Record<string, string> = {
   "z-ai/glm-5.1": "base2-free",
   "google/gemini-2.5-flash-lite": "file-picker",
   "google/gemini-3.1-flash-lite-preview": "file-picker-max",
-  "google/gemini-3.1-pro-preview": "thinker-with-files-gemini",
 };
 
 type ActionRunContext = {
@@ -192,6 +193,7 @@ function resolveUpstream(requestApiKey: string | null): UpstreamConfig | null {
     return {
       baseUrl,
       apiKey: requestApiKey,
+      apiKeySource: "request",
     };
   }
 
@@ -203,6 +205,7 @@ function resolveUpstream(requestApiKey: string | null): UpstreamConfig | null {
   return {
     baseUrl,
     apiKey: platformApiKey,
+    apiKeySource: "platform",
   };
 }
 
@@ -445,6 +448,22 @@ export function hashForCacheKey(value: string, salt?: string): string {
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0).toString(36);
+}
+
+export function maskApiKeyForLog(value: string | null | undefined): string {
+  const apiKey = readStringValue(value);
+  if (!apiKey) {
+    return "missing";
+  }
+
+  const fingerprint = hashForCacheKey(apiKey);
+  if (apiKey.length <= 4) {
+    return `***#${fingerprint}`;
+  }
+  if (apiKey.length <= 8) {
+    return `${apiKey.slice(0, 1)}***${apiKey.slice(-1)}#${fingerprint}`;
+  }
+  return `${apiKey.slice(0, 4)}***${apiKey.slice(-4)}#${fingerprint}`;
 }
 
 export function resolveUpstreamChatConnectTimeoutMs(params: {
@@ -1063,10 +1082,12 @@ async function createRunId(params: {
         }
         return null;
       }
-      proxyLog("warn", "run.create_rejected", {
+      proxyLog("error", "run.create_rejected", {
         req: params.requestId,
         status: response.status,
         bodyPreview: bodyPreview.slice(0, 300),
+        apiKeyMask: maskApiKeyForLog(params.upstream.apiKey),
+        apiKeySource: params.upstream.apiKeySource,
       });
       return null;
     }
@@ -1521,6 +1542,28 @@ async function acquireFreebuffSessionInstanceId(params: {
     method: "POST",
   });
   if (postSnapshot.rawStatus >= 400) {
+    if (postSnapshot.instanceId) {
+      return postSnapshot;
+    }
+
+    // Some upstream incidents reject POST while a prior session row still
+    // exists. Probe GET once so we can reuse any existing instance id.
+    const fallbackGetSnapshot = await requestFreebuffSessionSnapshot({
+      req: params.req,
+      upstream: params.upstream,
+      requestId: params.requestId,
+      method: "GET",
+    });
+    if (fallbackGetSnapshot.instanceId) {
+      proxyLog("warn", "freebuff.session_post_failed_reused_get", {
+        req: params.requestId,
+        postStatus: postSnapshot.rawStatus,
+        getStatus: fallbackGetSnapshot.rawStatus,
+        session: fallbackGetSnapshot.status ?? undefined,
+        instance: fallbackGetSnapshot.instanceId,
+      });
+      return fallbackGetSnapshot;
+    }
     return null;
   }
 
@@ -1819,6 +1862,84 @@ async function retryWithFreshFreebuffSession(
   }
 }
 
+async function ensureFreebuffInstanceIdBeforeFirstChatAttempt(params: {
+  actionCtx: ActionRunContext;
+  body: JsonRecord;
+  req: Request;
+  upstream: UpstreamConfig;
+  requestId: string;
+  freebuffSessionCacheKey: string | null;
+}): Promise<void> {
+  if (
+    getCodebuffFreebuffInstanceId(params.body) ||
+    readStringValue(params.req.headers.get("x-freebuff-instance-id"))
+  ) {
+    return;
+  }
+
+  if (params.freebuffSessionCacheKey) {
+    const cachedFreebuffInstanceId = await readCachedFreebuffInstanceId({
+      actionCtx: params.actionCtx,
+      cacheKey: params.freebuffSessionCacheKey,
+      requestId: params.requestId,
+    });
+    if (cachedFreebuffInstanceId) {
+      setCodebuffFreebuffInstanceId(params.body, cachedFreebuffInstanceId);
+      proxyLog("debug", "freebuff.cache_hit", {
+        req: params.requestId,
+        instance: cachedFreebuffInstanceId,
+      });
+      return;
+    }
+  }
+
+  let sessionSnapshot: FreebuffSessionSnapshot | null = null;
+  try {
+    sessionSnapshot = await acquireFreebuffSessionInstanceId({
+      req: params.req,
+      upstream: params.upstream,
+      requestId: params.requestId,
+    });
+  } catch (error) {
+    if (isAbortError(error)) {
+      proxyLog("warn", "chat.prewarm_freebuff_session_timeout", {
+        req: params.requestId,
+        timeoutMs: CACHED_UPSTREAM_CONNECT_TIMEOUT_MS,
+      });
+      return;
+    }
+    proxyLog("warn", "chat.prewarm_freebuff_session_failed", {
+      req: params.requestId,
+      error: logErrorMessage(error),
+    });
+    return;
+  }
+
+  const prewarmedInstanceId = sessionSnapshot?.instanceId ?? null;
+  if (!prewarmedInstanceId) {
+    proxyLog("debug", "chat.prewarm_freebuff_session_unavailable", {
+      req: params.requestId,
+    });
+    return;
+  }
+
+  setCodebuffFreebuffInstanceId(params.body, prewarmedInstanceId);
+  if (params.freebuffSessionCacheKey) {
+    await writeCachedFreebuffInstanceId({
+      actionCtx: params.actionCtx,
+      cacheKey: params.freebuffSessionCacheKey,
+      freebuffInstanceId: prewarmedInstanceId,
+      requestId: params.requestId,
+    });
+  }
+
+  proxyLog("info", "chat.prewarm_freebuff_session_ready", {
+    req: params.requestId,
+    instance: prewarmedInstanceId,
+    session: sessionSnapshot?.status ?? undefined,
+  });
+}
+
 export const codebuffChatCompletionsProxy = httpAction(async (ctx, req) => {
   const requestId = createRequestId();
   const startedAt = Date.now();
@@ -1873,25 +1994,15 @@ export const codebuffChatCompletionsProxy = httpAction(async (ctx, req) => {
   });
   const autoFreebuffSessionEnabled = shouldAutoManageFreebuffSession();
   const freebuffSessionCacheKey = resolveFreebuffSessionCacheKey(upstream.apiKey);
-  if (
-    freeMode &&
-    autoFreebuffSessionEnabled &&
-    !getCodebuffFreebuffInstanceId(bodyOrError) &&
-    !req.headers.get("x-freebuff-instance-id")?.trim() &&
-    freebuffSessionCacheKey
-  ) {
-    const cachedFreebuffInstanceId = await readCachedFreebuffInstanceId({
+  if (freeMode && autoFreebuffSessionEnabled) {
+    await ensureFreebuffInstanceIdBeforeFirstChatAttempt({
       actionCtx: ctx,
-      cacheKey: freebuffSessionCacheKey,
+      body: bodyOrError,
+      req,
+      upstream,
       requestId,
+      freebuffSessionCacheKey,
     });
-    if (cachedFreebuffInstanceId) {
-      setCodebuffFreebuffInstanceId(bodyOrError, cachedFreebuffInstanceId);
-      proxyLog("debug", "freebuff.cache_hit", {
-        req: requestId,
-        instance: cachedFreebuffInstanceId,
-      });
-    }
   }
   let upstreamHeaderWaitMs = 0;
   // For streaming, connect timeout only covers headers.

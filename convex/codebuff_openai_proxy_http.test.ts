@@ -8,6 +8,7 @@ import {
   getBearerToken,
   hashForCacheKey,
   isSseContentType,
+  maskApiKeyForLog,
   normalizeMessagesForOpenAiCompatibility,
   normalizeCodebuffBaseUrl,
   parseRunIdFromStartResponse,
@@ -25,6 +26,14 @@ import {
   shouldRetryFreshFreebuffSession,
   shouldRetryFreshRunId,
 } from "./codebuff_openai_proxy_http";
+
+function restoreEnvVar(name: string, originalValue: string | undefined): void {
+  if (originalValue === undefined) {
+    delete process.env[name];
+  } else {
+    process.env[name] = originalValue;
+  }
+}
 
 describe("normalizeCodebuffBaseUrl", () => {
   it("returns codebuff default when input is empty", () => {
@@ -108,7 +117,6 @@ describe("codebuffModels", () => {
         "z-ai/glm-5.1",
         "google/gemini-2.5-flash-lite",
         "google/gemini-3.1-flash-lite-preview",
-        "google/gemini-3.1-pro-preview",
       ]);
     } finally {
       if (originalModels === undefined) {
@@ -765,6 +773,17 @@ describe("hashForCacheKey", () => {
   });
 });
 
+describe("maskApiKeyForLog", () => {
+  it("masks long keys with prefix/suffix and hashed fingerprint", () => {
+    const masked = maskApiKeyForLog("cb_test_1234567890");
+    expect(masked).toMatch(/^cb_t\*\*\*7890#[a-z0-9]+$/);
+  });
+
+  it("returns missing when key is blank", () => {
+    expect(maskApiKeyForLog("   ")).toBe("missing");
+  });
+});
+
 describe("normalizeMessagesForOpenAiCompatibility", () => {
   it("collapses array content with Claude-style {text} blocks into a string", () => {
     const body = {
@@ -1068,7 +1087,9 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
   it("reuses cached auto-created run_id without creating a new run", async () => {
     const originalFetch = globalThis.fetch;
     const originalCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
+    const originalAutoFreebuff = process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
     process.env.CODEBUFF_AGENT_RUN_CACHE = "1";
+    process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = "0";
 
     const runQuery = vi.fn(async (queryName: string, args: { cacheKey: string }) => {
       if (queryName !== "agent_run_cache:getByCacheKey") {
@@ -1142,11 +1163,76 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       expect(runQuery).toHaveBeenCalled();
       expect(fetchMock).toHaveBeenCalledTimes(1);
     } finally {
-      if (originalCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalCache;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
+  it("logs run.create_rejected at error level with masked api key details", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
+    process.env.CODEBUFF_AGENT_RUN_CACHE = "0";
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const requestApiKey = "cb_test_1234567890";
+      const fetchMock = vi.fn(async (url: string | URL) => {
+        const target = String(url);
+        if (target.endsWith("/api/v1/agent-runs")) {
+          return new Response(
+            JSON.stringify({ error: "Invalid API key or user not found" }),
+            {
+              status: 404,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        throw new Error(`Unexpected URL: ${target}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const request = new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${requestApiKey}`,
+        },
+        body: JSON.stringify({
+          model: "z-ai/glm-5.1",
+          messages: [{ role: "user", content: "hello" }],
+          stream: false,
+        }),
+      });
+
+      const response = (await (codebuffChatCompletionsProxy as any)(
+        {} as any,
+        request,
+      )) as Response;
+      expect(response.status).toBe(502);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const errorLines = errorSpy.mock.calls.map((args) =>
+        args.map((value) => String(value)).join(" "),
+      );
+      const rejectedLog = errorLines.find((line) => line.includes("run.create_rejected"));
+      expect(rejectedLog).toBeDefined();
+      expect(rejectedLog).toContain("status=404");
+      expect(rejectedLog).toContain(
+        'bodyPreview={"error":"Invalid API key or user not found"}',
+      );
+      expect(rejectedLog).toContain(`apiKeyMask=${maskApiKeyForLog(requestApiKey)}`);
+      expect(rejectedLog).toContain("apiKeySource=request");
+
+      const warnLines = warnSpy.mock.calls.map((args) =>
+        args.map((value) => String(value)).join(" "),
+      );
+      expect(warnLines.some((line) => line.includes("run.create_rejected"))).toBe(false);
+    } finally {
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalCache);
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
       vi.stubGlobal("fetch", originalFetch);
     }
   });
@@ -1209,11 +1295,7 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       }
       expect(state.response.status).toBe(502);
     } finally {
-      if (originalCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalCache;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalCache);
       vi.useRealTimers();
       vi.stubGlobal("fetch", originalFetch);
     }
@@ -1222,8 +1304,10 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
   it("times out non-stream chat when upstream stalls after headers", async () => {
     const originalFetch = globalThis.fetch;
     const originalCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
+    const originalAutoFreebuff = process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
     vi.useFakeTimers();
     process.env.CODEBUFF_AGENT_RUN_CACHE = "0";
+    process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = "0";
 
     try {
       vi.stubGlobal(
@@ -1276,11 +1360,8 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       }
       expect(state.response.status).toBe(504);
     } finally {
-      if (originalCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalCache;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
       vi.useRealTimers();
       vi.stubGlobal("fetch", originalFetch);
     }
@@ -1289,8 +1370,10 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
   it("treats string AbortError rejections as upstream timeout", async () => {
     const originalFetch = globalThis.fetch;
     const originalCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
+    const originalAutoFreebuff = process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
     vi.useFakeTimers();
     process.env.CODEBUFF_AGENT_RUN_CACHE = "0";
+    process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = "0";
 
     try {
       vi.stubGlobal(
@@ -1337,11 +1420,8 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       const payload = (await state.response.json()) as { error?: string };
       expect(payload.error).toBe("Upstream response timeout");
     } finally {
-      if (originalCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalCache;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
       vi.useRealTimers();
       vi.stubGlobal("fetch", originalFetch);
     }
@@ -1350,7 +1430,9 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
   it("returns retry failure when stale-run recovery cannot create a fresh run", async () => {
     const originalFetch = globalThis.fetch;
     const originalCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
+    const originalAutoFreebuff = process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
     process.env.CODEBUFF_AGENT_RUN_CACHE = "0";
+    process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = "0";
 
     try {
       let runCreateCalls = 0;
@@ -1399,16 +1481,13 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       expect(payload.error).toContain("stale codebuff run_id");
       expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
-      if (originalCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalCache;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
       vi.stubGlobal("fetch", originalFetch);
     }
   });
 
-  it("recovers a free-mode 426 response by creating a freebuff session and retrying chat", async () => {
+  it("prewarms a freebuff session and recovers a free-mode 426 response by retrying chat once", async () => {
     const originalFetch = globalThis.fetch;
     const originalAgentRunCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
     const originalFreebuffSessionCache = process.env.CODEBUFF_FREEBUFF_SESSION_CACHE;
@@ -1422,6 +1501,7 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
 
     try {
       let chatCalls = 0;
+      let sessionCalls = 0;
       const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
         const target = String(url);
         if (target.endsWith("/api/v1/chat/completions")) {
@@ -1458,11 +1538,12 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
         }
 
         if (target.endsWith("/api/v1/freebuff/session")) {
+          sessionCalls += 1;
           expect(init?.method).toBe("POST");
           return new Response(
             JSON.stringify({
               status: "active",
-              instanceId: "inst-recovered-1",
+              instanceId: sessionCalls === 1 ? "inst-prewarm-1" : "inst-recovered-1",
             }),
             {
               status: 200,
@@ -1507,26 +1588,143 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       const retryMetadata = retryChatBody?.["codebuff_metadata"] as
         | Record<string, unknown>
         | undefined;
-      expect(firstMetadata?.freebuff_instance_id).toBeUndefined();
+      expect(firstMetadata?.freebuff_instance_id).toBe("inst-prewarm-1");
       expect(retryMetadata?.freebuff_instance_id).toBe("inst-recovered-1");
       expect(response.headers.get("x-freebuff-instance-id")).toBe("inst-recovered-1");
-      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
     } finally {
-      if (originalAgentRunCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalAgentRunCache;
-      }
-      if (originalFreebuffSessionCache === undefined) {
-        delete process.env.CODEBUFF_FREEBUFF_SESSION_CACHE;
-      } else {
-        process.env.CODEBUFF_FREEBUFF_SESSION_CACHE = originalFreebuffSessionCache;
-      }
-      if (originalAutoFreebuff === undefined) {
-        delete process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
-      } else {
-        process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = originalAutoFreebuff;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalAgentRunCache);
+      restoreEnvVar("CODEBUFF_FREEBUFF_SESSION_CACHE", originalFreebuffSessionCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
+  it("reuses GET /freebuff/session instance id when session POST fails during 426 recovery", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalAgentRunCache = process.env.CODEBUFF_AGENT_RUN_CACHE;
+    const originalFreebuffSessionCache = process.env.CODEBUFF_FREEBUFF_SESSION_CACHE;
+    const originalAutoFreebuff = process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
+    process.env.CODEBUFF_AGENT_RUN_CACHE = "0";
+    process.env.CODEBUFF_FREEBUFF_SESSION_CACHE = "0";
+    process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = "1";
+
+    let firstChatBody: Record<string, unknown> | null = null;
+    let retryChatBody: Record<string, unknown> | null = null;
+
+    try {
+      let chatCalls = 0;
+      let sessionPostCalls = 0;
+      let sessionGetCalls = 0;
+      const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const target = String(url);
+        if (target.endsWith("/api/v1/chat/completions")) {
+          chatCalls += 1;
+          const rawBody = typeof init?.body === "string" ? init.body : "{}";
+          const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+          if (chatCalls === 1) {
+            firstChatBody = parsedBody;
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message: "freebuff_update_required",
+                },
+              }),
+              {
+                status: 426,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+
+          retryChatBody = parsedBody;
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl_test",
+              object: "chat.completion",
+              choices: [{ index: 0, message: { role: "assistant", content: "E2E_OK" } }],
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+
+        if (target.endsWith("/api/v1/freebuff/session")) {
+          if ((init?.method ?? "GET") === "POST") {
+            sessionPostCalls += 1;
+            return new Response(
+              JSON.stringify({
+                error: "internal_error",
+                message: "insert failed",
+              }),
+              {
+                status: 500,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+
+          sessionGetCalls += 1;
+          return new Response(
+            JSON.stringify({
+              status: "active",
+              instanceId: "inst-fallback-1",
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+
+        throw new Error(`Unexpected URL: ${target}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const request = new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-key",
+        },
+        body: JSON.stringify({
+          model: "z-ai/glm-5.1",
+          messages: [{ role: "user", content: "hello" }],
+          stream: false,
+          codebuff_metadata: {
+            run_id: "caller-run",
+            cost_mode: "free",
+          },
+        }),
+      });
+
+      const response = (await (codebuffChatCompletionsProxy as any)(
+        {
+          runQuery: vi.fn(),
+          runMutation: vi.fn(),
+        } as any,
+        request,
+      )) as Response;
+
+      expect(response.status).toBe(200);
+      const firstMetadata = firstChatBody?.["codebuff_metadata"] as
+        | Record<string, unknown>
+        | undefined;
+      const retryMetadata = retryChatBody?.["codebuff_metadata"] as
+        | Record<string, unknown>
+        | undefined;
+      expect(firstMetadata?.freebuff_instance_id).toBe("inst-fallback-1");
+      expect(retryMetadata?.freebuff_instance_id).toBe("inst-fallback-1");
+      expect(response.headers.get("x-freebuff-instance-id")).toBe("inst-fallback-1");
+      expect(sessionPostCalls).toBe(2);
+      expect(sessionGetCalls).toBe(2);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    } finally {
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalAgentRunCache);
+      restoreEnvVar("CODEBUFF_FREEBUFF_SESSION_CACHE", originalFreebuffSessionCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
       vi.stubGlobal("fetch", originalFetch);
     }
   });
@@ -1609,21 +1807,9 @@ describe("codebuffChatCompletionsProxy retry/timeout behavior", () => {
       expect(runMutation).toHaveBeenCalledTimes(1);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     } finally {
-      if (originalAgentRunCache === undefined) {
-        delete process.env.CODEBUFF_AGENT_RUN_CACHE;
-      } else {
-        process.env.CODEBUFF_AGENT_RUN_CACHE = originalAgentRunCache;
-      }
-      if (originalFreebuffSessionCache === undefined) {
-        delete process.env.CODEBUFF_FREEBUFF_SESSION_CACHE;
-      } else {
-        process.env.CODEBUFF_FREEBUFF_SESSION_CACHE = originalFreebuffSessionCache;
-      }
-      if (originalAutoFreebuff === undefined) {
-        delete process.env.CODEBUFF_AUTO_FREEBUFF_SESSION;
-      } else {
-        process.env.CODEBUFF_AUTO_FREEBUFF_SESSION = originalAutoFreebuff;
-      }
+      restoreEnvVar("CODEBUFF_AGENT_RUN_CACHE", originalAgentRunCache);
+      restoreEnvVar("CODEBUFF_FREEBUFF_SESSION_CACHE", originalFreebuffSessionCache);
+      restoreEnvVar("CODEBUFF_AUTO_FREEBUFF_SESSION", originalAutoFreebuff);
       vi.stubGlobal("fetch", originalFetch);
     }
   });
